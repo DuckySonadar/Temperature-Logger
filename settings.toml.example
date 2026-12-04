@@ -1,0 +1,5 @@
+# Copy to settings.toml on the CIRCUITPY drive and edit.
+CIRCUITPY_WIFI_SSID = "my-network-or-phone-hotspot"
+CIRCUITPY_WIFI_PASSWORD = ""      # leave empty for an open network
+TZ_OFFSET_HOURS = -5              # your UTC offset; DST is NOT applied automatically
+NTP_SERVER = "pool.ntp.org"

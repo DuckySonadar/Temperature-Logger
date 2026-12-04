@@ -1,0 +1,10 @@
+# Install with:  circup install -r requirements.txt   (or copy from the Adafruit bundle)
+adafruit_mcp9600
+adafruit_ili9341
+adafruit_focaltouch
+adafruit_sdcard
+adafruit_ntp
+adafruit_display_text
+adafruit_connection_manager
+adafruit_register
+adafruit_bus_device
