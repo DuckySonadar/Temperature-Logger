@@ -55,7 +55,7 @@ SD_CS_PIN = board.A3
 TFT_RST_PIN = None      # BFF does not route RST by default; set if you wired it
 BACKLIGHT_PIN = None    # BFF does not route LIT by default; None = always on
 
-DISPLAY_ROTATION = 90   # 90 or 270 for landscape; swap if the image is upside down
+DISPLAY_ROTATION = 0    # 0 or 180 (both landscape); use 180 if the image is upside down
 # Touch calibration.  Set TOUCH_DEBUG = True to show raw -> mapped coordinates
 # in the status line, then adjust the flips until taps land where you touch.
 TOUCH_DEBUG = False
@@ -77,11 +77,17 @@ TZ_OFFSET_HOURS = os.getenv("TZ_OFFSET_HOURS", 0)
 NTP_SERVER = os.getenv("NTP_SERVER", "pool.ntp.org")
 
 SD_MOUNT = "/sd"
-NATIVE_W, NATIVE_H = 240, 320  # ILI9341 panel in portrait
+# adafruit_ili9341 sets the panel up as 320x240 landscape (MADCTL 0x38), so
+# rotation 0 is already landscape.  The FT6206 touch controller still reports
+# raw coordinates in portrait (x 0..239, y 0..319).
+NATIVE_W, NATIVE_H = 320, 240
+TOUCH_RAW_W, TOUCH_RAW_H = 240, 320
 
-# UI geometry for the 320x240 landscape screen
-GRAPH_X, GRAPH_Y, GRAPH_W, GRAPH_H = 10, 54, 300, 120
-BTN_X, BTN_Y, BTN_W, BTN_H = 10, 200, 300, 36
+# UI geometry for the 320x240 landscape screen:
+#   status line / [temperature | button] / stats line / graph / axis + info
+BTN_X, BTN_Y, BTN_W, BTN_H = 184, 16, 130, 44
+STATS_Y = 66
+GRAPH_X, GRAPH_Y, GRAPH_W, GRAPH_H = 10, 80, 300, 126
 
 NAN = float("nan")
 C_BG, C_LINE, C_GRID, C_BORDER = 0, 1, 2, 3
@@ -127,15 +133,15 @@ class RollingWindow:
 
 
 def map_touch(rx, ry, rotation, flip_x, flip_y, width, height):
-    """Convert raw FT6206 portrait coordinates to screen coordinates."""
-    if rotation == 90:
-        x, y = ry, NATIVE_W - 1 - rx
-    elif rotation == 270:
-        x, y = NATIVE_H - 1 - ry, rx
-    elif rotation == 180:
-        x, y = NATIVE_W - 1 - rx, NATIVE_H - 1 - ry
+    """Convert raw FT6206 portrait coordinates to landscape screen coordinates.
+
+    Measured on hardware (rotation 0): screen x = mirrored raw y, screen y =
+    raw x.  The flips are only for correcting a differently wired panel.
+    """
+    if rotation == 180:
+        x, y = ry, TOUCH_RAW_W - 1 - rx
     else:
-        x, y = rx, ry
+        x, y = TOUCH_RAW_H - 1 - ry, rx
     if flip_x:
         x = width - 1 - x
     if flip_y:
@@ -259,26 +265,33 @@ def sync_time():
 # --------------------------------------------------------------------------
 # Hardware setup
 # --------------------------------------------------------------------------
+# MCP9600 addresses, default (0x67) first.
+MCP9600_ADDRESSES = (0x67, 0x66, 0x65, 0x64, 0x63, 0x62, 0x61, 0x60)
+
+
 def find_devices(buses):
-    """Scan the I2C buses; return (MCP9600 or None, touch controller or None)."""
+    """Probe the I2C buses; return (MCP9600 or None, touch controller or None).
+
+    Deliberately does NOT use i2c.scan(): on the ESP32-S3 the scan's address-only
+    probe locks up the MCP9600 (it answers that one scan, then NACKs everything
+    until power-cycled). Instead we just try to initialise each driver and let a
+    missing device raise.
+    """
     mcp = touch = None
     for i2c in buses:
-        while not i2c.try_lock():
-            pass
-        try:
-            found = i2c.scan()
-        finally:
-            i2c.unlock()
         if mcp is None:
-            for addr in found:
-                if 0x60 <= addr <= 0x67:
+            for addr in MCP9600_ADDRESSES:
+                try:
                     mcp = adafruit_mcp9600.MCP9600(i2c, address=addr)  # defaults to K type
+                    print("MCP9600 found at", hex(addr))
                     break
-        if touch is None and 0x38 in found:
+                except (ValueError, RuntimeError, OSError):
+                    pass
+        if touch is None:
             try:
                 touch = Adafruit_FocalTouch(i2c, debug=False)
-            except (ValueError, RuntimeError, OSError) as err:
-                print("touch init failed:", repr(err))
+            except (ValueError, RuntimeError, OSError):
+                pass
     return mcp, touch
 
 
@@ -306,10 +319,11 @@ class UI:
 
         self.status = label.Label(font, text="starting...", color=0xAAAAAA,
                                   anchor_point=(0, 0), anchored_position=(4, 2))
-        self.temp = label.Label(font, text="--.-- C", color=0xFFFFFF, scale=4,
-                                anchor_point=(0, 0), anchored_position=(4, 14))
-        self.stats = label.Label(font, text="", color=0xAAAAAA, line_spacing=1.3,
-                                 anchor_point=(0, 0), anchored_position=(236, 16))
+        self.temp = label.Label(font, text="--.-- C", color=0xFFFFFF, scale=3,
+                                anchor_point=(0, 0.5),
+                                anchored_position=(4, BTN_Y + BTN_H // 2))
+        self.stats = label.Label(font, text="", color=0xAAAAAA,
+                                 anchor_point=(0, 0), anchored_position=(GRAPH_X, STATS_Y))
 
         self.graph_pal = displayio.Palette(4)
         self.graph_pal[C_BG] = 0x000000
@@ -340,7 +354,7 @@ class UI:
         self.btn_pal[0] = 0x00A000
         button = vectorio.Rectangle(pixel_shader=self.btn_pal, width=BTN_W,
                                     height=BTN_H, x=BTN_X, y=BTN_Y)
-        self.btn_label = label.Label(font, text="START LOGGING", color=0xFFFFFF, scale=2,
+        self.btn_label = label.Label(font, text="START LOG", color=0xFFFFFF, scale=2,
                                      anchor_point=(0.5, 0.5),
                                      anchored_position=(BTN_X + BTN_W // 2, BTN_Y + BTN_H // 2))
 
@@ -355,7 +369,7 @@ class UI:
 
     def set_button(self, logging):
         self.btn_pal[0] = 0xC00000 if logging else 0x00A000
-        self.btn_label.text = "STOP LOGGING" if logging else "START LOGGING"
+        self.btn_label.text = "STOP LOG" if logging else "START LOG"
 
     @staticmethod
     def in_button(x, y, margin=6):
@@ -438,6 +452,7 @@ def main():
         time.sleep(2)
         mcp, touch_retry = find_devices(buses)
         touch = touch or touch_retry
+    print("touch controller:", "found" if touch is not None else "NOT FOUND")
 
     ui.status.text = "Syncing time..."
     ui.refresh()
@@ -490,6 +505,7 @@ def main():
                                      TOUCH_FLIP_Y, ui.width, ui.height)
                     if TOUCH_DEBUG:
                         touch_text = " raw %d,%d -> %d,%d" % (rx, ry, x, y)
+                        print("touch" + touch_text)
                         dirty = True
                     pressed = ui.in_button(x, y)
             except (OSError, RuntimeError, KeyError):
@@ -532,7 +548,7 @@ def main():
             if stat_lo is None:
                 ui.stats.text = ""
             else:
-                ui.stats.text = "Max %.1f\nMin %.1f\nAmb %.1f" % (
+                ui.stats.text = "Max %.1f   Min %.1f   Ambient %.1f" % (
                     to_display_units(stat_hi), to_display_units(stat_lo),
                     to_display_units(cold) if cold == cold else 0.0)
             dirty = True
