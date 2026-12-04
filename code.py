@@ -23,6 +23,7 @@ import os
 import time
 
 import board
+import busio
 import digitalio
 import displayio
 import rtc
@@ -54,6 +55,12 @@ TFT_DC_PIN = board.RX
 SD_CS_PIN = board.A3
 TFT_RST_PIN = None      # BFF does not route RST by default; set if you wired it
 BACKLIGHT_PIN = None    # BFF does not route LIT by default; None = always on
+# Optional: wire the MCP9600 VIN pad to this pin (instead of the STEMMA 3V) and the
+# code will power-cycle the chip at start-up / on failed connects.  Some units stop
+# answering after a soft reboot until power is removed.  None = not used.
+MCP_POWER_PIN = None
+# Adafruit's MCP9600 guide says the I2C frequency must be set explicitly.
+I2C_FREQUENCY = 100000
 
 DISPLAY_ROTATION = 90   # 90 or 270 for landscape; swap if the image is upside down
 # Touch calibration.  Set TOUCH_DEBUG = True to show raw -> mapped coordinates
@@ -259,42 +266,100 @@ def sync_time():
 # --------------------------------------------------------------------------
 # Hardware setup
 # --------------------------------------------------------------------------
-def find_devices(buses):
-    """Scan the I2C buses; return (MCP9600 or None, touch controller or None)."""
+_mcp_power = None
+
+
+def power_cycle_mcp():
+    """Cycle the MCP9600's supply if it is wired to MCP_POWER_PIN."""
+    global _mcp_power
+    if MCP_POWER_PIN is None:
+        return
+    if _mcp_power is None:
+        _mcp_power = digitalio.DigitalInOut(MCP_POWER_PIN)
+        _mcp_power.direction = digitalio.Direction.OUTPUT
+    _mcp_power.value = False
+    time.sleep(0.2)
+    _mcp_power.value = True
+    time.sleep(0.3)
+
+
+def clear_bus(scl_pin, sda_pin):
+    """Standard I2C bus clear: 9 clocks then a STOP, to free a half-finished transfer."""
+    scl = digitalio.DigitalInOut(scl_pin)
+    sda = digitalio.DigitalInOut(sda_pin)
+    try:
+        scl.switch_to_output(True)
+        sda.switch_to_input()
+        for _ in range(9):
+            scl.value = False
+            time.sleep(0.00002)
+            scl.value = True
+            time.sleep(0.00002)
+        sda.switch_to_output(False)
+        time.sleep(0.00002)
+        sda.value = True
+        time.sleep(0.00002)
+    finally:
+        scl.deinit()
+        sda.deinit()
+
+
+def i2c_pin_pairs():
+    """(SCL, SDA) pairs to search: the STEMMA QT port first, then the header pads."""
+    pairs = []
+    for scl_name, sda_name in (("SCL1", "SDA1"), ("SCL", "SDA")):
+        if hasattr(board, scl_name) and hasattr(board, sda_name):
+            pairs.append((getattr(board, scl_name), getattr(board, sda_name)))
+    return pairs
+
+
+def close_buses(buses):
+    for bus in buses:
+        try:
+            bus.deinit()
+        except Exception:
+            pass
+    del buses[:]
+
+
+def connect_sensors(pin_pairs, buses):
+    """One attempt to find the MCP9600 and the touch controller.
+
+    `buses` is filled with the open I2C buses (the caller closes them before the
+    next attempt).  Returns (mcp or None, touch or None, message).
+    """
     mcp = touch = None
-    for i2c in buses:
+    message = "MCP9600 not found - check wiring"
+    for scl, sda in pin_pairs:
+        try:
+            clear_bus(scl, sda)
+            i2c = busio.I2C(scl, sda, frequency=I2C_FREQUENCY)
+        except (ValueError, RuntimeError) as err:
+            print("I2C open failed:", repr(err))
+            continue
+        buses.append(i2c)
         while not i2c.try_lock():
             pass
         try:
             found = i2c.scan()
         finally:
             i2c.unlock()
+        print("I2C scan", scl, sda, [hex(a) for a in found])
         if mcp is None:
             for addr in found:
                 if 0x60 <= addr <= 0x67:
-                    mcp = adafruit_mcp9600.MCP9600(i2c, address=addr)  # defaults to K type
+                    try:
+                        mcp = adafruit_mcp9600.MCP9600(i2c, address=addr)  # K type default
+                    except (OSError, RuntimeError, ValueError) as err:
+                        print("MCP9600 init failed:", repr(err))
+                        message = "MCP9600 0x%02X seen but not responding" % addr
                     break
         if touch is None and 0x38 in found:
             try:
                 touch = Adafruit_FocalTouch(i2c, debug=False)
             except (ValueError, RuntimeError, OSError) as err:
                 print("touch init failed:", repr(err))
-    return mcp, touch
-
-
-def open_i2c_buses():
-    buses = []
-    for name in ("STEMMA_I2C", "I2C"):
-        factory = getattr(board, name, None)
-        if factory is None:
-            continue
-        try:
-            bus = factory()
-        except (ValueError, RuntimeError):
-            continue
-        if all(bus is not b for b in buses):
-            buses.append(bus)
-    return buses
+    return mcp, touch, message
 
 
 class UI:
@@ -430,14 +495,21 @@ def main():
         boot_button = digitalio.DigitalInOut(board.BUTTON)
         boot_button.pull = digitalio.Pull.UP
 
-    buses = open_i2c_buses()
-    mcp, touch = find_devices(buses)
-    while mcp is None:
-        ui.status.text = "MCP9600 not found - check I2C wiring"
+    pin_pairs = i2c_pin_pairs()
+    buses = []
+    failures = 0
+    while True:
+        close_buses(buses)  # release the pins before trying again
+        power_cycle_mcp()
+        mcp, touch, message = connect_sensors(pin_pairs, buses)
+        if mcp is not None:
+            break
+        failures += 1
+        ui.status.text = message
+        ui.info.text = "Retrying (%d)... if it persists, unplug USB and replug" % failures
         ui.refresh()
         time.sleep(2)
-        mcp, touch_retry = find_devices(buses)
-        touch = touch or touch_retry
+    ui.info.text = ""
 
     ui.status.text = "Syncing time..."
     ui.refresh()
