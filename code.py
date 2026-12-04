@@ -61,6 +61,11 @@ BACKLIGHT_PIN = None    # BFF does not route LIT by default; None = always on
 MCP_POWER_PIN = None
 # Adafruit's MCP9600 guide says the I2C frequency must be set explicitly.
 I2C_FREQUENCY = 100000
+# The MCP9600 NAKs zero-length writes (which is all an I2C scan does) and sometimes
+# NAKs ordinary transfers too, so we talk to it directly and retry instead of
+# trusting the scan.  0x67 is the Adafruit breakout's default address.
+MCP9600_ADDRESS = 0x67
+MCP_TRIES = 10
 
 DISPLAY_ROTATION = 90   # 90 or 270 for landscape; swap if the image is upside down
 # Touch calibration.  Set TOUCH_DEBUG = True to show raw -> mapped coordinates
@@ -322,6 +327,33 @@ def close_buses(buses):
     del buses[:]
 
 
+def open_mcp9600(i2c, candidates):
+    """Try each address several times.  Returns (MCP9600 or None, last error text)."""
+    why = "no reply"
+    for addr in candidates:
+        for _ in range(MCP_TRIES):
+            try:
+                return adafruit_mcp9600.MCP9600(i2c, address=addr), ""  # K type default
+            except OSError as err:  # NAK / I/O error: the chip sometimes needs a retry
+                why = "0x%02X %r" % (addr, err)
+                time.sleep(0.01)
+            except (RuntimeError, ValueError) as err:  # answered, but not an MCP9600
+                why = "0x%02X %r" % (addr, err)
+                break
+    print("MCP9600 init failed:", why)
+    return None, why
+
+
+def read_temperatures(mcp):
+    """Hot and cold junction in C; retries because the chip occasionally NAKs."""
+    for _ in range(3):
+        try:
+            return mcp.temperature, mcp.ambient_temperature
+        except OSError:
+            time.sleep(0.01)
+    return NAN, NAN
+
+
 def connect_sensors(pin_pairs, buses):
     """One attempt to find the MCP9600 and the touch controller.
 
@@ -346,14 +378,11 @@ def connect_sensors(pin_pairs, buses):
             i2c.unlock()
         print("I2C scan", scl, sda, [hex(a) for a in found])
         if mcp is None:
-            for addr in found:
-                if 0x60 <= addr <= 0x67:
-                    try:
-                        mcp = adafruit_mcp9600.MCP9600(i2c, address=addr)  # K type default
-                    except (OSError, RuntimeError, ValueError) as err:
-                        print("MCP9600 init failed:", repr(err))
-                        message = "MCP9600 0x%02X seen but not responding" % addr
-                    break
+            candidates = [MCP9600_ADDRESS] + [
+                a for a in found if 0x60 <= a <= 0x67 and a != MCP9600_ADDRESS]
+            mcp, why = open_mcp9600(i2c, candidates)
+            if mcp is None:
+                message = "MCP9600 not answering: " + why
         if touch is None and 0x38 in found:
             try:
                 touch = Adafruit_FocalTouch(i2c, debug=False)
@@ -578,10 +607,7 @@ def main():
             next_sample += SAMPLE_INTERVAL_S
             if next_sample < now:  # fell far behind (e.g. a slow NTP attempt)
                 next_sample = now + SAMPLE_INTERVAL_S
-            try:
-                hot, cold = mcp.temperature, mcp.ambient_temperature
-            except (OSError, RuntimeError):
-                hot = cold = NAN
+            hot, cold = read_temperatures(mcp)
             window.add(hot)
 
             if logger.logging:
